@@ -28,7 +28,7 @@
 //! lowest path-id) of the first view with a hit. The complete route includes
 //! its router-local peer ID (`Route::peer`, `None` for loc-rib).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -57,7 +57,7 @@ pub const DEFAULT_VIEW_ORDER: [RibView; 5] = [
 
 /// Complete address of one trie: `context` + `afi_safi` pick the table (see
 /// [`TableId`]), and `rd` picks the per-RD trie within it for the L3VPN
-/// families. Together with an [`IpAddr`], this is everything a lookup needs
+/// families. Together with an IP address, this is everything a lookup needs
 /// to run an LPM. The caller derives it from whatever context it has at
 /// hand; we never guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,9 +91,9 @@ impl LookupTarget {
 }
 
 /// A single address lookup against one router's RIB.
-pub struct LookupRequest<'a> {
+pub struct LookupRequest<'a, A> {
     /// The address being resolved.
-    pub addr: IpAddr,
+    pub addr: A,
     /// Resolves which peer's adj-rib to read; unused when the match comes from
     /// loc-rib.
     pub neighbor: Option<IpAddr>,
@@ -104,8 +104,8 @@ pub struct LookupRequest<'a> {
     pub view_order: &'a [RibView],
 }
 
-impl<'a> LookupRequest<'a> {
-    pub fn new(addr: IpAddr, targets: &'a [LookupTarget]) -> Self {
+impl<'a, A> LookupRequest<'a, A> {
+    pub fn new(addr: A, targets: &'a [LookupTarget]) -> Self {
         Self {
             addr,
             neighbor: None,
@@ -145,8 +145,11 @@ pub struct Match<P, E> {
 /// Implemented for IPv4/IPv6 prefixes with either `()` (unicast) or
 /// [`LabeledRouteExtra`] (labeled unicast and VPN) payloads.
 pub trait LookupPrefix<E>: Prefix + Copy {
+    /// Address type corresponding to this prefix family.
+    type Addr: Copy;
+
     /// Converts an address of this family to a host prefix.
-    fn host_prefix(addr: IpAddr) -> Option<Self>;
+    fn host_prefix(addr: Self::Addr) -> Self;
 
     /// Selects a typed trie, or returns `None` for an incompatible table,
     /// an absent view, or a VPN target without a populated RD.
@@ -158,13 +161,12 @@ pub trait LookupPrefix<E>: Prefix + Copy {
 }
 
 macro_rules! impl_lookup_prefix {
-    ($prefix:ty, $addr:ident, $bits:literal, $unicast:ident, $labeled:ident, $vpn:ident) => {
+    ($prefix:ty, $addr:ty, $bits:literal, $unicast:ident, $labeled:ident, $vpn:ident) => {
         impl LookupPrefix<()> for $prefix {
-            fn host_prefix(addr: IpAddr) -> Option<Self> {
-                match addr {
-                    IpAddr::$addr(addr) => Self::new(addr, $bits).ok(),
-                    _ => None,
-                }
+            type Addr = $addr;
+
+            fn host_prefix(addr: Self::Addr) -> Self {
+                Self::new(addr, $bits).expect("host prefix length is valid")
             }
 
             fn trie(
@@ -180,7 +182,9 @@ macro_rules! impl_lookup_prefix {
         }
 
         impl LookupPrefix<LabeledRouteExtra> for $prefix {
-            fn host_prefix(addr: IpAddr) -> Option<Self> {
+            type Addr = $addr;
+
+            fn host_prefix(addr: Self::Addr) -> Self {
                 <Self as LookupPrefix<()>>::host_prefix(addr)
             }
 
@@ -201,7 +205,7 @@ macro_rules! impl_lookup_prefix {
 
 impl_lookup_prefix!(
     Ipv4Net,
-    V4,
+    Ipv4Addr,
     32,
     Ipv4Unicast,
     Ipv4LabeledUnicast,
@@ -210,7 +214,7 @@ impl_lookup_prefix!(
 
 impl_lookup_prefix!(
     Ipv6Net,
-    V6,
+    Ipv6Addr,
     128,
     Ipv6Unicast,
     Ipv6LabeledUnicast,
@@ -223,8 +227,40 @@ impl_lookup_prefix!(
 ///
 /// For example, `lookup::<Ipv4Net, ()>` searches IPv4 unicast targets;
 /// `lookup::<Ipv4Net, LabeledRouteExtra>` searches labeled IPv4 and VPN
-/// targets. Incompatible target types and address families are skipped.
-pub fn lookup<P, E>(rib: &RouterRib, req: &LookupRequest<'_>) -> Option<Match<P, E>>
+/// targets. Incompatible target types are skipped.
+///
+/// The request address must have the same family as `P`:
+///
+/// ```
+/// use ipnet::{Ipv4Net, Ipv6Net};
+/// use netcalyx_rib::{LookupRequest, RouterRib, lookup};
+/// use std::net::{Ipv4Addr, Ipv6Addr};
+///
+/// let rib = RouterRib::default();
+/// let v4 = LookupRequest::new(Ipv4Addr::LOCALHOST, &[]);
+/// let v6 = LookupRequest::new(Ipv6Addr::LOCALHOST, &[]);
+/// assert!(lookup::<Ipv4Net, ()>(&rib, &v4).is_none());
+/// assert!(lookup::<Ipv6Net, ()>(&rib, &v6).is_none());
+/// ```
+///
+/// ```compile_fail
+/// use std::net::Ipv6Addr;
+/// use ipnet::Ipv4Net;
+/// use netcalyx_rib::{LookupRequest, RouterRib, lookup};
+///
+/// let request = LookupRequest::new(Ipv6Addr::LOCALHOST, &[]);
+/// let _ = lookup::<Ipv4Net, ()>(&RouterRib::default(), &request);
+/// ```
+///
+/// ```compile_fail
+/// use std::net::Ipv4Addr;
+/// use ipnet::Ipv6Net;
+/// use netcalyx_rib::{LookupRequest, RouterRib, lookup};
+///
+/// let request = LookupRequest::new(Ipv4Addr::LOCALHOST, &[]);
+/// let _ = lookup::<Ipv6Net, ()>(&RouterRib::default(), &request);
+/// ```
+pub fn lookup<P, E>(rib: &RouterRib, req: &LookupRequest<'_, P::Addr>) -> Option<Match<P, E>>
 where
     P: LookupPrefix<E>,
     E: Clone,
@@ -237,7 +273,7 @@ where
 fn lookup_target<P, E>(
     rib: &RouterRib,
     target: &LookupTarget,
-    addr: IpAddr,
+    addr: P::Addr,
     neighbor: Option<IpAddr>,
     view_order: &[RibView],
 ) -> Option<Match<P, E>>
@@ -248,7 +284,7 @@ where
     let table = rib.tables.get(&target.table_id())?.as_ref();
     let neighbor_peers = neighbor.map(|a| rib.resolve_peer(target.context, a));
 
-    let net = P::host_prefix(addr)?;
+    let net = P::host_prefix(addr);
     let hit = lookup_views(rib, neighbor_peers, view_order, net, |view| {
         P::trie(table, view, target.rd)
     })?;

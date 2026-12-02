@@ -96,6 +96,9 @@ Resolve `route.peer` through `router.peers.key(id)` when a `PeerKey` is needed.
 
 Call `lookup::<Ipv4Net, ()>` or `lookup::<Ipv6Net, ()>` for unicast;
 use `LabeledRouteExtra` instead of `()` for labeled unicast and VPN.
+`LookupRequest::new` takes an `Ipv4Addr` for IPv4 lookups or an `Ipv6Addr`
+for IPv6 lookups; mixing address and prefix families is a compile-time error.
+The optional neighbor remains an `IpAddr`, independent of the route family.
 Targets with incompatible prefix/payload types are skipped, even when they
 have a route, so the first compatible hit wins. VPN lookups still require
 the target's RD.
