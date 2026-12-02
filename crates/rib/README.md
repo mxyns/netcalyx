@@ -82,11 +82,23 @@ wherever the new snapshot still shares the value. See also the module doc on
 `LookupTarget`s (`(context, afi-safi[, rd])`), tried in order. Within a target,
 views are consulted in `DEFAULT_VIEW_ORDER` (`loc-rib` first, then the
 adj-ribs; overridable per request), and the first view with a hit returns its
-active path as a `Match`. On adj-rib views the optional neighbor address is
+active path as a `Match<P, E>`. On adj-rib views the optional neighbor address is
 resolved to its `PeerId`s via `RouterRib::resolve_peer`, and the LPM is taken
 per peer (the deepest prefix holding a path from that peer). With no neighbor,
 or an ambiguous one, the lowest `(peer_address, bgp_id)` among matching peers
 wins.
+
+`Match<P, E>` contains the matched `prefix: P`, the complete owned
+`route: Route<E>`, and the answering `view` and `target`. Route attributes
+remain shared through `Arc`; path ID, path marking, payload and router-local
+peer ID are retained on `route` rather than flattened into the result.
+Resolve `route.peer` through `router.peers.key(id)` when a `PeerKey` is needed.
+
+Call `lookup::<Ipv4Net, ()>` or `lookup::<Ipv6Net, ()>` for unicast;
+use `LabeledRouteExtra` instead of `()` for labeled unicast and VPN.
+Targets with incompatible prefix/payload types are skipped, even when they
+have a route, so the first compatible hit wins. VPN lookups still require
+the target's RD.
 
 ## RIB views
 

@@ -19,8 +19,11 @@ use netcalyx_bgp_pkt::nlri::MplsLabel;
 use netcalyx_bmp_pkt::BmpPeerType;
 use netcalyx_bmp_pkt::v4::PathMarking;
 
+use crate::attrs::RouteAttributes;
 use crate::lookup::*;
-use crate::model::{AfiSafiTable, LabeledRoutes, MultiRoute, RouterRib, Routes, VpnRoutes};
+use crate::model::{
+    AfiSafiRib, AfiSafiTable, LabeledRoutes, MultiRoute, RouterRib, Routes, VpnRoutes,
+};
 
 fn peer_key(asn: u32, addr: Ipv4Addr) -> PeerKey {
     PeerKey::new(
@@ -61,6 +64,190 @@ fn router_with_table(target: LookupTarget, table: AfiSafiTable) -> RouterRib {
 }
 
 #[test]
+fn generic_match_preserves_the_complete_route_and_custom_payload() {
+    let router = RouterRib::default();
+    let mut table = AfiSafiRib::<Routes<Ipv4Net, String>>::default();
+    let prefix = "10.0.0.0/24".parse().unwrap();
+    let attrs = Arc::new(RouteAttributes::default());
+    let marking = PathMarking::new(netcalyx_bmp_pkt::v4::PathStatus::BEST, None);
+    table.loc_rib_mut().routes.insert(
+        prefix,
+        Arc::new(MultiRoute {
+            paths: vec![Route {
+                attrs: Arc::clone(&attrs),
+                peer: None,
+                path_id: 42,
+                path_marking: marking,
+                extra: "custom payload".to_owned(),
+            }],
+        }),
+    );
+
+    let target = LookupTarget::new(RibContext::Global, AfiSafiType::Ipv4Unicast);
+    let hit = lookup_views(
+        &router,
+        None,
+        &DEFAULT_VIEW_ORDER,
+        "10.0.0.1/32".parse().unwrap(),
+        |view| Some(&table.view(view)?.routes),
+    )
+    .unwrap();
+    let hit: Match<Ipv4Net, String> = to_owned(hit, &target);
+    table.clear_view(RibView::Loc);
+
+    assert_eq!(hit.prefix, prefix);
+    assert!(Arc::ptr_eq(&hit.route.attrs, &attrs));
+    assert_eq!(hit.route.peer, None);
+    assert_eq!(hit.route.path_id, 42);
+    assert_eq!(hit.route.path_marking.path_status(), marking.path_status());
+    assert_eq!(hit.route.extra, "custom payload");
+}
+
+#[test]
+fn generic_match_shares_view_peer_and_active_path_selection() {
+    let mut router = RouterRib::default();
+    let low = router.add_peer(peer_key(1, Ipv4Addr::new(192, 168, 0, 1)));
+    let high = router.add_peer(peer_key(2, Ipv4Addr::new(192, 168, 0, 2)));
+    let mut table = AfiSafiRib::<Routes<Ipv4Net>>::default();
+    let shorter = "10.0.0.0/16".parse().unwrap();
+    let longer = "10.0.0.0/24".parse().unwrap();
+    table.loc_rib_mut().routes.insert(
+        longer,
+        Arc::new(MultiRoute {
+            paths: vec![route(99)],
+        }),
+    );
+    table.adj_rib_view_mut(false, false).routes.insert(
+        shorter,
+        Arc::new(MultiRoute {
+            paths: vec![route_from(Some(low), 16)],
+        }),
+    );
+    let mut backup = route_from(Some(high), 1);
+    backup.path_marking = PathMarking::new(netcalyx_bmp_pkt::v4::PathStatus::BACKUP, None);
+    table.adj_rib_view_mut(false, false).routes.insert(
+        longer,
+        Arc::new(MultiRoute {
+            paths: vec![backup, route_from(Some(high), 24)],
+        }),
+    );
+    let net = "10.0.0.1/32".parse().unwrap();
+    let target = LookupTarget::new(RibContext::Global, AfiSafiType::Ipv4Unicast);
+    router.insert_table(target.context, AfiSafiTable::Ipv4Unicast(table));
+    let find = |peers: Option<&[PeerId]>, views: &[RibView]| {
+        let table = router.tables.get(&target.table_id()).unwrap();
+        lookup_views(&router, peers, views, net, |view| {
+            <Ipv4Net as LookupPrefix<()>>::trie(table, view, None)
+        })
+        .map(|hit| to_owned(hit, &target))
+    };
+
+    assert_eq!(find(None, &DEFAULT_VIEW_ORDER).unwrap().route.path_id, 99);
+    let adj_first = [RibView::AdjInPre, RibView::Loc];
+    let any_peer = find(None, &adj_first).unwrap();
+    assert_eq!(any_peer.prefix, shorter);
+    assert_eq!(any_peer.route.peer, Some(low));
+    let high_peer = find(Some(&[high]), &adj_first).unwrap();
+    assert_eq!(high_peer.prefix, longer);
+    assert_eq!(high_peer.route.path_id, 24);
+    assert_eq!(high_peer.route.peer, Some(high));
+    assert_eq!(find(Some(&[]), &adj_first).unwrap().route.path_id, 99);
+    assert!(find(Some(&[]), &[RibView::AdjInPre]).is_none());
+    assert!(find(None, &[]).is_none());
+}
+
+#[test]
+fn generic_match_preserves_ipv6_vpn_labels_and_selects_the_rd() {
+    let mut table = AfiSafiRib::<VpnRoutes<Ipv6Net>>::default();
+    let rd = RouteDistinguisher::As2Administrator { asn2: 1, number: 1 };
+    let other_rd = RouteDistinguisher::As2Administrator { asn2: 1, number: 2 };
+    let prefix = "2001:db8::/32".parse().unwrap();
+    let extra = LabeledRouteExtra::Mpls(Box::new([MplsLabel::new([0, 0, 1])]));
+    table.loc_rib_mut().table_mut(rd).insert(
+        prefix,
+        Arc::new(MultiRoute {
+            paths: vec![Route {
+                attrs: Arc::new(RouteAttributes::default()),
+                peer: None,
+                path_id: 7,
+                path_marking: PathMarking::new(netcalyx_bmp_pkt::v4::PathStatus::BEST, None),
+                extra: extra.clone(),
+            }],
+        }),
+    );
+    let target = LookupTarget::new(RibContext::Global, AfiSafiType::L3VpnIpv6Unicast);
+    let router = router_with_table(target, AfiSafiTable::L3VpnIpv6Unicast(table));
+    let find = |rd, addr| {
+        lookup::<Ipv6Net, LabeledRouteExtra>(
+            &router,
+            &LookupRequest::new(addr, &[target.with_rd(rd)]),
+        )
+    };
+    let net = IpAddr::V6("2001:db8::1".parse().unwrap());
+    let hit: Match<Ipv6Net, LabeledRouteExtra> = find(rd, net).unwrap();
+    assert_eq!(hit.prefix, prefix);
+    assert_eq!(hit.route.path_id, 7);
+    assert_eq!(hit.route.extra, extra);
+    assert!(find(other_rd, net).is_none());
+    assert!(find(rd, IpAddr::V6("2001:db9::1".parse().unwrap())).is_none());
+}
+
+#[test]
+fn typed_lookup_skips_incompatible_targets_even_when_they_have_routes() {
+    let unicast = LookupTarget::new(RibContext::Global, AfiSafiType::Ipv4Unicast);
+    let labeled = LookupTarget::new(RibContext::Global, AfiSafiType::Ipv4LabeledUnicast);
+    let ipv6 = LookupTarget::new(RibContext::Global, AfiSafiType::Ipv6Unicast);
+    let mut router = RouterRib::default();
+    let mut table = AfiSafiRib::<Routes<Ipv4Net>>::default();
+    table.loc_rib_mut().routes.insert(
+        "10.0.0.0/24".parse().unwrap(),
+        Arc::new(MultiRoute {
+            paths: vec![route(1)],
+        }),
+    );
+    router.insert_table(unicast.context, AfiSafiTable::Ipv4Unicast(table));
+    let mut table = AfiSafiRib::<LabeledRoutes<Ipv4Net>>::default();
+    let extra = LabeledRouteExtra::default();
+    table.loc_rib_mut().routes.insert(
+        "10.0.0.0/24".parse().unwrap(),
+        Arc::new(MultiRoute {
+            paths: vec![Route {
+                attrs: Arc::new(RouteAttributes::default()),
+                peer: None,
+                path_id: 2,
+                path_marking: PathMarking::new(netcalyx_bmp_pkt::v4::PathStatus::BEST, None),
+                extra: extra.clone(),
+            }],
+        }),
+    );
+    router.insert_table(labeled.context, AfiSafiTable::Ipv4LabeledUnicast(table));
+    let mut table = AfiSafiRib::<Routes<Ipv6Net>>::default();
+    table.loc_rib_mut().routes.insert(
+        "::/0".parse().unwrap(),
+        Arc::new(MultiRoute {
+            paths: vec![route(3)],
+        }),
+    );
+    router.insert_table(ipv6.context, AfiSafiTable::Ipv6Unicast(table));
+
+    for targets in [[ipv6, labeled, unicast], [ipv6, unicast, labeled]] {
+        let req = LookupRequest::new("10.0.0.1".parse().unwrap(), &targets);
+        let plain = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
+        assert_eq!(plain.target, unicast);
+        assert_eq!(plain.route.path_id, 1);
+        let labeled_hit = lookup::<Ipv4Net, LabeledRouteExtra>(&router, &req).unwrap();
+        assert_eq!(labeled_hit.target, labeled);
+        assert_eq!(labeled_hit.route.path_id, 2);
+        assert_eq!(labeled_hit.route.extra, extra);
+
+        let req = LookupRequest::new("2001:db8::1".parse().unwrap(), &targets);
+        assert_eq!(lookup::<Ipv6Net, ()>(&router, &req).unwrap().target, ipv6);
+        assert!(lookup::<Ipv4Net, ()>(&router, &req).is_none());
+        assert!(lookup::<Ipv6Net, LabeledRouteExtra>(&router, &req).is_none());
+    }
+}
+
+#[test]
 fn vrf_neighbor_resolves_only_within_its_rd_context() {
     let rd = RouteDistinguisher::As2Administrator { asn2: 1, number: 1 };
     let target = LookupTarget::new(RibContext::Vrf(rd), AfiSafiType::Ipv4Unicast);
@@ -95,9 +282,9 @@ fn vrf_neighbor_resolves_only_within_its_rd_context() {
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets)
         .neighbor(Some(IpAddr::V4(addr)));
-    let m = lookup(&router, &req).unwrap();
-    assert_eq!(m.path_id, 2);
-    assert_eq!(m.peer, Some(vrf));
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
+    assert_eq!(m.route.path_id, 2);
+    assert_eq!(m.route.peer, router.peers.id(&vrf));
 }
 
 #[test]
@@ -129,24 +316,22 @@ fn l3vpn_adj_rib_lookup_with_neighbor_reads_the_rd_trie() {
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     let neighbor = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 2)));
     let targets = [target.with_rd(rd)];
-    let m = lookup(
+    let m = lookup::<Ipv4Net, LabeledRouteExtra>(
         &router,
         &LookupRequest::new(addr, &targets).neighbor(neighbor),
     )
     .unwrap();
     assert_eq!(m.view, RibView::AdjInPre);
-    assert_eq!(m.peer, Some(pe_b));
-    assert_eq!(m.path_id, 2);
+    assert_eq!(m.route.peer, router.peers.id(&pe_b));
+    assert_eq!(m.route.path_id, 2);
     assert_eq!(
-        m.extra,
-        Some(LabeledRouteExtra::Mpls(Box::new([MplsLabel::new([
-            0, 0, 2
-        ])])))
+        m.route.extra,
+        LabeledRouteExtra::Mpls(Box::new([MplsLabel::new([0, 0, 2])]))
     );
 
     let other = [target.with_rd(other_rd)];
     assert!(
-        lookup(
+        lookup::<Ipv4Net, LabeledRouteExtra>(
             &router,
             &LookupRequest::new(addr, &other).neighbor(neighbor)
         )
@@ -174,15 +359,15 @@ fn matches_via_loc_rib_and_picks_the_longest_prefix() {
 
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5)), &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
     assert_eq!(m.view, RibView::Loc);
-    assert_eq!(m.path_id, 2);
-    assert_eq!(m.prefix, "10.0.1.0/24".parse::<IpNet>().unwrap());
-    assert_eq!(m.peer, None);
-    assert_eq!(m.extra, None);
-    // Proves `to_match` carried over the winning route's own attrs, not just
+    assert_eq!(m.route.path_id, 2);
+    assert_eq!(m.prefix, "10.0.1.0/24".parse::<Ipv4Net>().unwrap());
+    assert_eq!(m.route.peer, None);
+    assert_eq!(m.route.extra, ());
+    // Proves `to_owned` carried over the winning route's own attrs, not just
     // its path_id: route(1)'s local_pref is 1, route(2)'s is 2.
-    assert_eq!(m.attrs.local_pref, Some(2));
+    assert_eq!(m.route.attrs.local_pref, Some(2));
 }
 
 #[test]
@@ -202,10 +387,10 @@ fn falls_back_to_adj_rib_when_loc_rib_has_no_match() {
 
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
     assert_eq!(m.view, RibView::AdjInPre);
-    assert_eq!(m.path_id, 9);
-    assert_eq!(m.peer, Some(peer));
+    assert_eq!(m.route.path_id, 9);
+    assert_eq!(m.route.peer, router.peers.id(&peer));
 }
 
 #[test]
@@ -228,11 +413,11 @@ fn view_precedence_prefers_adj_out_pre_over_adj_in_pre_when_both_match() {
 
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
     // adj_rib_out_pre (path 2) precedes adj_rib_in_pre (path 1) in
     // DEFAULT_VIEW_ORDER.
     assert_eq!(m.view, RibView::AdjOutPre);
-    assert_eq!(m.path_id, 2);
+    assert_eq!(m.route.path_id, 2);
 }
 
 #[test]
@@ -256,9 +441,9 @@ fn neighbor_selects_the_exact_peer() {
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets)
         .neighbor(Some(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 2))));
-    let m = lookup(&router, &req).unwrap();
-    assert_eq!(m.path_id, 20);
-    assert_eq!(m.peer, Some(peer_b));
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
+    assert_eq!(m.route.path_id, 20);
+    assert_eq!(m.route.peer, router.peers.id(&peer_b));
 }
 
 #[test]
@@ -289,9 +474,9 @@ fn ambiguous_neighbor_picks_the_lowest_matching_candidate() {
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets)
         .neighbor(Some(neighbor));
-    let m = lookup(&router, &req).unwrap();
-    assert_eq!(m.path_id, 30);
-    assert_eq!(m.peer, Some(lowest_hit));
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
+    assert_eq!(m.route.path_id, 30);
+    assert_eq!(m.route.peer, router.peers.id(&lowest_hit));
 }
 
 #[test]
@@ -323,10 +508,10 @@ fn neighbor_lpm_falls_back_to_a_shorter_prefix_held_by_that_peer() {
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets)
         .neighbor(Some(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1))));
-    let m = lookup(&router, &req).unwrap();
-    assert_eq!(m.path_id, 16);
-    assert_eq!(m.prefix, "10.0.0.0/16".parse::<IpNet>().unwrap());
-    assert_eq!(m.peer, Some(mine));
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
+    assert_eq!(m.route.path_id, 16);
+    assert_eq!(m.prefix, "10.0.0.0/16".parse::<Ipv4Net>().unwrap());
+    assert_eq!(m.route.peer, router.peers.id(&mine));
 }
 
 #[test]
@@ -346,7 +531,7 @@ fn unknown_neighbor_yields_no_match_even_if_other_peers_have_one() {
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets)
         .neighbor(Some(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 99))));
-    assert!(lookup(&router, &req).is_none());
+    assert!(lookup::<Ipv4Net, ()>(&router, &req).is_none());
 }
 
 #[test]
@@ -368,10 +553,10 @@ fn no_neighbor_picks_the_lowest_peer_address_deterministically() {
 
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
     // 192.168.0.2 < 192.168.0.5
-    assert_eq!(m.path_id, 20);
-    assert_eq!(m.peer, Some(peer_b));
+    assert_eq!(m.route.path_id, 20);
+    assert_eq!(m.route.peer, router.peers.id(&peer_b));
 }
 
 #[test]
@@ -396,15 +581,15 @@ fn vpn_target_without_rd_never_matches() {
 
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets);
-    assert!(lookup(&router, &req).is_none());
+    assert!(lookup::<Ipv4Net, LabeledRouteExtra>(&router, &req).is_none());
 
     let targets_with_rd = [target.with_rd(rd)];
     let req_with_rd = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets_with_rd);
-    let m = lookup(&router, &req_with_rd).unwrap();
-    assert_eq!(m.path_id, 1);
+    let m = lookup::<Ipv4Net, LabeledRouteExtra>(&router, &req_with_rd).unwrap();
+    assert_eq!(m.route.path_id, 1);
     assert_eq!(m.view, RibView::Loc);
-    assert_eq!(m.peer, None);
-    assert_eq!(m.extra, Some(LabeledRouteExtra::default()));
+    assert_eq!(m.route.peer, None);
+    assert_eq!(m.route.extra, LabeledRouteExtra::default());
 }
 
 #[test]
@@ -432,10 +617,10 @@ fn adj_rib_lookup_threads_peer_and_extra_for_labeled_families() {
 
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv4Net, LabeledRouteExtra>(&router, &req).unwrap();
     assert_eq!(m.view, RibView::AdjInPre);
-    assert_eq!(m.peer, Some(peer));
-    assert_eq!(m.extra, Some(extra));
+    assert_eq!(m.route.peer, router.peers.id(&peer));
+    assert_eq!(m.route.extra, extra);
 }
 
 #[test]
@@ -460,7 +645,7 @@ fn view_order_can_be_overridden() {
     let targets = [target];
     let req =
         LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets).view_order(&no_loc);
-    assert!(lookup(&router, &req).is_none());
+    assert!(lookup::<Ipv4Net, ()>(&router, &req).is_none());
 }
 
 #[test]
@@ -487,9 +672,9 @@ fn multi_target_lookup_falls_back_to_a_later_target_when_the_first_misses() {
 
     let targets = [vrf_target, global_target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
     assert_eq!(m.target, global_target);
-    assert_eq!(m.path_id, 1);
+    assert_eq!(m.route.path_id, 1);
 }
 
 #[test]
@@ -520,9 +705,9 @@ fn multi_target_lookup_prefers_the_first_target_when_both_hit() {
 
     let targets = [vrf_target, global_target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
     assert_eq!(m.target, vrf_target);
-    assert_eq!(m.path_id, 1);
+    assert_eq!(m.route.path_id, 1);
 }
 
 #[test]
@@ -540,9 +725,9 @@ fn ipv6_unicast_lookup_matches_via_loc_rib() {
     let targets = [target];
     let addr = IpAddr::V6("2001:db8::1".parse().unwrap());
     let req = LookupRequest::new(addr, &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv6Net, ()>(&router, &req).unwrap();
     assert_eq!(m.view, RibView::Loc);
-    assert_eq!(m.path_id, 1);
+    assert_eq!(m.route.path_id, 1);
 }
 
 #[test]
@@ -559,9 +744,9 @@ fn address_family_mismatched_with_the_table_yields_no_match() {
 
     let targets = [target];
     // Same table_id family (Ipv4Unicast), but an IPv6 address: the
-    // (table, addr) match in `lookup_target` falls through to `_ => None`.
+    // typed host-prefix conversion rejects the address.
     let req = LookupRequest::new(IpAddr::V6("::1".parse().unwrap()), &targets);
-    assert!(lookup(&router, &req).is_none());
+    assert!(lookup::<Ipv4Net, ()>(&router, &req).is_none());
 }
 
 #[test]
@@ -590,10 +775,10 @@ fn ipv6_labeled_unicast_lookup_matches_via_adj_rib() {
     let targets = [target];
     let addr = IpAddr::V6("2001:db8::1".parse().unwrap());
     let req = LookupRequest::new(addr, &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv6Net, LabeledRouteExtra>(&router, &req).unwrap();
     assert_eq!(m.view, RibView::AdjInPre);
-    assert_eq!(m.peer, Some(peer));
-    assert_eq!(m.extra, Some(extra));
+    assert_eq!(m.route.peer, router.peers.id(&peer));
+    assert_eq!(m.route.extra, extra);
 }
 
 #[test]
@@ -619,12 +804,12 @@ fn l3vpn_ipv6_unicast_lookup_requires_matching_rd() {
 
     let targets_without_rd = [target];
     let req_without_rd = LookupRequest::new(addr, &targets_without_rd);
-    assert!(lookup(&router, &req_without_rd).is_none());
+    assert!(lookup::<Ipv6Net, LabeledRouteExtra>(&router, &req_without_rd).is_none());
 
     let targets_with_rd = [target.with_rd(rd)];
     let req_with_rd = LookupRequest::new(addr, &targets_with_rd);
-    let m = lookup(&router, &req_with_rd).unwrap();
-    assert_eq!(m.path_id, 1);
+    let m = lookup::<Ipv6Net, LabeledRouteExtra>(&router, &req_with_rd).unwrap();
+    assert_eq!(m.route.path_id, 1);
     assert_eq!(m.view, RibView::Loc);
 }
 
@@ -650,9 +835,9 @@ fn loc_rib_hit_with_no_active_path_falls_through_to_adj_rib() {
 
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
     assert_eq!(m.view, RibView::AdjInPre);
-    assert_eq!(m.path_id, 1);
+    assert_eq!(m.route.path_id, 1);
 }
 
 #[test]
@@ -672,9 +857,9 @@ fn loc_rib_empty_deepest_node_falls_back_to_a_shorter_loc_rib_prefix() {
 
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets);
-    let m = lookup(&router, &req).unwrap();
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
     assert_eq!(m.view, RibView::Loc);
-    assert_eq!(m.prefix, "10.0.0.0/16".parse::<IpNet>().unwrap());
+    assert_eq!(m.prefix, "10.0.0.0/16".parse::<Ipv4Net>().unwrap());
 }
 
 #[test]
@@ -703,9 +888,9 @@ fn no_neighbor_prefers_the_lowest_peer_even_if_it_only_holds_a_shorter_prefix() 
 
     let targets = [target];
     let req = LookupRequest::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), &targets);
-    let m = lookup(&router, &req).unwrap();
-    assert_eq!(m.path_id, 16);
-    assert_eq!(m.peer, Some(low));
+    let m = lookup::<Ipv4Net, ()>(&router, &req).unwrap();
+    assert_eq!(m.route.path_id, 16);
+    assert_eq!(m.route.peer, router.peers.id(&low));
 }
 
 #[test]
@@ -730,8 +915,8 @@ fn removed_peer_no_longer_answers() {
     let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
     let by_neighbor = LookupRequest::new(addr, &targets)
         .neighbor(Some(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1))));
-    assert!(lookup(&router, &by_neighbor).is_none());
+    assert!(lookup::<Ipv4Net, ()>(&router, &by_neighbor).is_none());
 
-    let m = lookup(&router, &LookupRequest::new(addr, &targets)).unwrap();
-    assert_eq!(m.peer, Some(kept));
+    let m = lookup::<Ipv4Net, ()>(&router, &LookupRequest::new(addr, &targets)).unwrap();
+    assert_eq!(m.route.peer, router.peers.id(&kept));
 }

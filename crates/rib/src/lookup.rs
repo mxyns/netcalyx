@@ -25,21 +25,20 @@
 //! deterministic across calls.
 //!
 //! A lookup returns one [`Match`]: the active path (best, else primary, else
-//! lowest path-id) of the first view with a hit, plus the peer that answered
-//! (`Match::peer`, `None` for loc-rib).
+//! lowest path-id) of the first view with a hit. The complete route includes
+//! its router-local peer ID (`Route::peer`, `None` for loc-rib).
 
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::{Ipv4Net, Ipv6Net};
 use prefix_trie::{Prefix, PrefixMap};
 use smallvec::SmallVec;
 
 use netcalyx_bgp_pkt::nlri::RouteDistinguisher;
 use netcalyx_bmp_pkt::PeerKey;
 
-use crate::attrs::RouteAttributes;
-use crate::model::{AfiSafiRib, AfiSafiTable, MultiRoute, PeerId, Route, RouterRib};
+use crate::model::{AfiSafiTable, MultiRoute, PeerId, Route, RouterRib};
 use crate::types::{AfiSafiType, LabeledRouteExtra, RibContext, RibView, TableId};
 
 // RIB views and their precedence
@@ -129,97 +128,132 @@ impl<'a> LookupRequest<'a> {
 /// What a lookup returns: the active path (see [`MultiRoute::active_path_of`])
 /// of the first [`RibView`] with a hit.
 #[derive(Debug, Clone)]
-pub struct Match {
+pub struct Match<P, E> {
     /// The trie node that matched, i.e. the LPM result.
-    pub prefix: IpNet,
-    /// Path attributes of the active path.
-    pub attrs: Arc<RouteAttributes>,
-    /// Forwarding information (MPLS label stack / SRv6 SID); `None` for
-    /// unlabeled families.
-    pub extra: Option<LabeledRouteExtra>,
-    /// BGP Path-ID of the active path.
-    pub path_id: u32,
+    pub prefix: P,
+    /// The complete active path, with shared attributes and a typed payload.
+    pub route: Route<E>,
     /// Which of the five views answered.
     pub view: RibView,
     /// The `(context, afi-safi[, rd])` the match came from, echoed back for
     /// callers juggling more than one target per lookup.
     pub target: LookupTarget,
-    /// The peer whose adj-rib answered; `None` when `view` is `RibView::Loc`.
-    /// Normalized like [`peer_identity`](crate::types::peer_identity).
-    pub peer: Option<PeerKey>,
 }
 
-/// Lets a generic route payload expose its labeled forwarding info, if any.
-pub trait RouteExtra {
-    fn as_labeled(&self) -> Option<&LabeledRouteExtra>;
+/// Selects the address and table families supported by a typed [`lookup`].
+///
+/// Implemented for IPv4/IPv6 prefixes with either `()` (unicast) or
+/// [`LabeledRouteExtra`] (labeled unicast and VPN) payloads.
+pub trait LookupPrefix<E>: Prefix + Copy {
+    /// Converts an address of this family to a host prefix.
+    fn host_prefix(addr: IpAddr) -> Option<Self>;
+
+    /// Selects a typed trie, or returns `None` for an incompatible table,
+    /// an absent view, or a VPN target without a populated RD.
+    fn trie(
+        table: &AfiSafiTable,
+        view: RibView,
+        rd: Option<RouteDistinguisher>,
+    ) -> Option<&PrefixMap<Self, Arc<MultiRoute<E>>>>;
 }
 
-impl RouteExtra for () {
-    fn as_labeled(&self) -> Option<&LabeledRouteExtra> {
-        None
-    }
+macro_rules! impl_lookup_prefix {
+    ($prefix:ty, $addr:ident, $bits:literal, $unicast:ident, $labeled:ident, $vpn:ident) => {
+        impl LookupPrefix<()> for $prefix {
+            fn host_prefix(addr: IpAddr) -> Option<Self> {
+                match addr {
+                    IpAddr::$addr(addr) => Self::new(addr, $bits).ok(),
+                    _ => None,
+                }
+            }
+
+            fn trie(
+                table: &AfiSafiTable,
+                view: RibView,
+                _rd: Option<RouteDistinguisher>,
+            ) -> Option<&PrefixMap<Self, Arc<MultiRoute<()>>>> {
+                match table {
+                    AfiSafiTable::$unicast(rib) => Some(&rib.view(view)?.routes),
+                    _ => None,
+                }
+            }
+        }
+
+        impl LookupPrefix<LabeledRouteExtra> for $prefix {
+            fn host_prefix(addr: IpAddr) -> Option<Self> {
+                <Self as LookupPrefix<()>>::host_prefix(addr)
+            }
+
+            fn trie(
+                table: &AfiSafiTable,
+                view: RibView,
+                rd: Option<RouteDistinguisher>,
+            ) -> Option<&PrefixMap<Self, Arc<MultiRoute<LabeledRouteExtra>>>> {
+                match table {
+                    AfiSafiTable::$labeled(rib) => Some(&rib.view(view)?.routes),
+                    AfiSafiTable::$vpn(rib) => rib.view(view)?.table_ref(rd?),
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl RouteExtra for LabeledRouteExtra {
-    fn as_labeled(&self) -> Option<&LabeledRouteExtra> {
-        Some(self)
-    }
-}
+impl_lookup_prefix!(
+    Ipv4Net,
+    V4,
+    32,
+    Ipv4Unicast,
+    Ipv4LabeledUnicast,
+    L3VpnIpv4Unicast
+);
+
+impl_lookup_prefix!(
+    Ipv6Net,
+    V6,
+    128,
+    Ipv6Unicast,
+    Ipv6LabeledUnicast,
+    L3VpnIpv6Unicast
+);
 
 // Lookup
 
-/// Try every target in order against one router's RIB; the first hit wins.
-pub fn lookup(rib: &RouterRib, req: &LookupRequest<'_>) -> Option<Match> {
+/// Try targets in order; the first hit with the requested types wins.
+///
+/// For example, `lookup::<Ipv4Net, ()>` searches IPv4 unicast targets;
+/// `lookup::<Ipv4Net, LabeledRouteExtra>` searches labeled IPv4 and VPN
+/// targets. Incompatible target types and address families are skipped.
+pub fn lookup<P, E>(rib: &RouterRib, req: &LookupRequest<'_>) -> Option<Match<P, E>>
+where
+    P: LookupPrefix<E>,
+    E: Clone,
+{
     req.targets
         .iter()
         .find_map(|target| lookup_target(rib, target, req.addr, req.neighbor, req.view_order))
 }
 
-fn lookup_target(
+fn lookup_target<P, E>(
     rib: &RouterRib,
     target: &LookupTarget,
     addr: IpAddr,
     neighbor: Option<IpAddr>,
     view_order: &[RibView],
-) -> Option<Match> {
+) -> Option<Match<P, E>>
+where
+    P: LookupPrefix<E>,
+    E: Clone,
+{
     let table = rib.tables.get(&target.table_id())?.as_ref();
     let neighbor_peers = neighbor.map(|a| rib.resolve_peer(target.context, a));
 
-    match (table, addr) {
-        (AfiSafiTable::Ipv4Unicast(r), IpAddr::V4(a)) => {
-            let net = Ipv4Net::new(a, 32).ok()?;
-            let hit = lookup_views(rib, r, neighbor_peers, view_order, net, |t| Some(&t.routes))?;
-            Some(to_match(hit, target))
-        }
-        (AfiSafiTable::Ipv6Unicast(r), IpAddr::V6(a)) => {
-            let net = Ipv6Net::new(a, 128).ok()?;
-            let hit = lookup_views(rib, r, neighbor_peers, view_order, net, |t| Some(&t.routes))?;
-            Some(to_match(hit, target))
-        }
-        (AfiSafiTable::Ipv4LabeledUnicast(r), IpAddr::V4(a)) => {
-            let net = Ipv4Net::new(a, 32).ok()?;
-            let hit = lookup_views(rib, r, neighbor_peers, view_order, net, |t| Some(&t.routes))?;
-            Some(to_match(hit, target))
-        }
-        (AfiSafiTable::Ipv6LabeledUnicast(r), IpAddr::V6(a)) => {
-            let net = Ipv6Net::new(a, 128).ok()?;
-            let hit = lookup_views(rib, r, neighbor_peers, view_order, net, |t| Some(&t.routes))?;
-            Some(to_match(hit, target))
-        }
-        (AfiSafiTable::L3VpnIpv4Unicast(r), IpAddr::V4(a)) => {
-            let net = Ipv4Net::new(a, 32).ok()?;
-            let rd = target.rd?;
-            let hit = lookup_views(rib, r, neighbor_peers, view_order, net, |t| t.table_ref(rd))?;
-            Some(to_match(hit, target))
-        }
-        (AfiSafiTable::L3VpnIpv6Unicast(r), IpAddr::V6(a)) => {
-            let net = Ipv6Net::new(a, 128).ok()?;
-            let rd = target.rd?;
-            let hit = lookup_views(rib, r, neighbor_peers, view_order, net, |t| t.table_ref(rd))?;
-            Some(to_match(hit, target))
-        }
-        _ => None,
-    }
+    let net = P::host_prefix(addr)?;
+    let hit = lookup_views(rib, neighbor_peers, view_order, net, |view| {
+        P::trie(table, view, target.rd)
+    })?;
+
+    Some(to_owned(hit, target))
 }
 
 type ViewHit<'a, P, E> = (Option<PeerKey>, P, &'a Route<E>, RibView);
@@ -227,30 +261,31 @@ type ViewHit<'a, P, E> = (Option<PeerKey>, P, &'a Route<E>, RibView);
 /// Walk the views in precedence order, returning the first active path found.
 /// All peers share one trie per view, so the LPM is taken per peer: the
 /// deepest node holding a path from that peer, not just the trie's deepest.
-fn lookup_views<'a, T, P, E>(
+fn lookup_views<'a, P, E>(
     rib: &'a RouterRib,
-    table: &'a AfiSafiRib<T>,
     neighbor_peers: Option<&[PeerId]>,
     view_order: &[RibView],
     net: P,
-    trie: impl Fn(&'a T) -> Option<&'a PrefixMap<P, Arc<MultiRoute<E>>>>,
+    trie: impl Fn(RibView) -> Option<&'a PrefixMap<P, Arc<MultiRoute<E>>>>,
 ) -> Option<ViewHit<'a, P, E>>
 where
-    T: Clone,
     P: Prefix + Copy + 'a,
-    E: Clone,
+    E: 'a,
 {
     for &view in view_order {
-        let Some(t) = table.view(view).and_then(&trie) else {
+        let Some(t) = trie(view) else {
             continue;
         };
+
         let hit = match view {
             RibView::Loc => deepest_for(t, &net, None)
                 .and_then(|(prefix, m)| Some((None, prefix, m.active_path_of(None)?))),
+
             _ => adj_hit(rib, neighbor_peers, t, &net).and_then(|(id, pk, prefix, m)| {
                 Some((Some(pk), prefix, m.active_path_of(Some(id))?))
             }),
         };
+
         if let Some((peer, prefix, route)) = hit {
             return Some((peer, prefix, route, view));
         }
@@ -273,6 +308,7 @@ where
         Some(_) => trie.cover(net).filter(|(_, m)| m.has(peer)).last(),
         None => None,
     };
+
     hit.map(|(prefix, m)| (prefix, m.as_ref()))
 }
 
@@ -293,6 +329,7 @@ where
         let (prefix, multi) = deepest_for(trie, net, Some(id))?;
         return Some((id, *rib.peers.key(id)?, prefix, multi));
     }
+
     // The lowest-keyed peer may only hold a shorter prefix, so walk the chain.
     // Deepest covering node per peer; later (longer) nodes overwrite earlier.
     let mut hits: SmallVec<[(PeerId, P, &'a MultiRoute<E>); 4]> = SmallVec::new();
@@ -301,31 +338,29 @@ where
             if neighbor_peers.is_some_and(|c| !c.contains(&id)) {
                 continue;
             }
+
             match hits.iter_mut().find(|(h, ..)| *h == id) {
                 Some(h) => *h = (id, prefix, multi.as_ref()),
                 None => hits.push((id, prefix, multi.as_ref())),
             }
         }
     }
+
     hits.into_iter()
         .filter_map(|(id, prefix, multi)| Some((id, *rib.peers.key(id)?, prefix, multi)))
         .min_by_key(|(_, pk, ..)| (pk.peer_address(), pk.bgp_id()))
 }
 
-fn to_match<P, E>(hit: ViewHit<'_, P, E>, target: &LookupTarget) -> Match
+fn to_owned<P, E>(hit: ViewHit<'_, P, E>, target: &LookupTarget) -> Match<P, E>
 where
-    P: Copy + Into<IpNet>,
-    E: RouteExtra,
+    E: Clone,
 {
-    let (peer, prefix, route, view) = hit;
+    let (_, prefix, route, view) = hit;
     Match {
-        prefix: prefix.into(),
-        attrs: Arc::clone(&route.attrs),
-        extra: route.extra.as_labeled().cloned(),
-        path_id: route.path_id,
+        prefix,
+        route: route.clone(),
         view,
         target: *target,
-        peer,
     }
 }
 
